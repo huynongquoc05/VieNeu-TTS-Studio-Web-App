@@ -261,39 +261,484 @@ def start_tunnel(
     print(f"⚠️ Nhà cung cấp tunnel không hợp lệ: {provider}")
     return None
 
-    proc = subprocess.Popen(
-        [bin_path, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
 
-    def _cleanup() -> None:
-        if proc.poll() is None:
-            proc.terminate()
+# ==============================================================================
+# CẤU HÌNH MẶC ĐỊNH & TIỆN ÍCH XỬ LÝ VĂN BẢN
+# ==============================================================================
+SAMPLE_RATE = 48000
+DEFAULT_OUTPUT_DIR = (
+    Path("/kaggle/working/vieneu_studio_outputs")
+    if Path("/kaggle/working").exists()
+    else Path("./vieneu_studio_outputs")
+)
+
+SAMPLE_SEGMENTS: List[Dict[str, Any]] = [
+    {
+        "name": "01_hook",
+        "voice": "",
+        "temp": 0.8,
+        "pause": 0.8,
+        "text": (
+            "Khi nhắc đến những nhân vật sở hữu nội lực khủng khiếp nhất trong Thiên Long Bát Bộ... "
+            "phần lớn độc giả sẽ nghĩ ngay đến Hư Trúc. Thế nhưng... có một nhân vật khác, "
+            "mà nếu chỉ xét riêng về nội lực, liệu người đó có thực sự vượt qua cả Hư Trúc hay không? "
+            "Không ai khác... đó chính là Đoàn Dự!"
+        ),
+    },
+    {
+        "name": "02_cao_trao",
+        "voice": "",
+        "temp": 0.85,
+        "pause": 0.9,
+        "text": (
+            "Chính Tiêu Phong đã phải ngầm thừa nhận... nội lực của Đoàn Dự vượt qua cả mình! "
+            "Nếu chỉ chạy mười mấy dặm, ông vẫn có thể thắng. Nhưng nếu kéo dài đến sáu mươi dặm... "
+            "người thua, chắc chắn sẽ là Tiêu Phong!"
+        ),
+    },
+    {
+        "name": "03_outro",
+        "voice": "",
+        "temp": 0.8,
+        "pause": 0.3,
+        "text": (
+            "Còn bạn, bạn nghĩ sao về màn so kè này? Hãy để lại quan điểm của bạn ở phần bình luận "
+            "bên dưới để chúng ta cùng bàn luận nhé!"
+        ),
+    },
+]
+
+
+def clean_markdown_text(text: str) -> str:
+    """Loại bỏ ký tự định dạng Markdown cơ bản để TTS không đọc vấp."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"(?m)^\s{0,3}#{1,6}\s+", "", text)
+    cleaned = re.sub(r"(?m)^\s*[-*+]\s+", "", cleaned)
+    cleaned = re.sub(r"(?m)^\s*>\s?", "", cleaned)
+    cleaned = re.sub(r"(\*\*|__|\*|`|~~)", "", cleaned)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+    cleaned = re.sub(r"[ \t]+", " ", cleaned)
+    return cleaned.strip()
+
+
+def slugify(name: str, fallback: str = "item") -> str:
+    """Chuyển tên dự án / tên đoạn thành chuỗi tên file an toàn."""
+    safe = re.sub(r"[^\w\-]+", "_", (name or "").strip(), flags=re.UNICODE).strip("_")
+    return safe[:60] or fallback
+
+
+def detect_region(label: str) -> str:
+    """Phân loại vùng miền hiển thị trong danh sách chọn giọng."""
+    low = label.lower()
+    if "bắc" in low:
+        return "Bắc"
+    if "trung" in low:
+        return "Trung"
+    if "nam" in low:
+        return "Nam"
+    return "Khác"
+
+
+# ==============================================================================
+# ENGINE SUY LUẬN VIENEU-TTS (THREAD-SAFE)
+# ==============================================================================
+class VieNeuEngine:
+    """Bọc SDK Vieneu để tái sử dụng model, bảo vệ luồng GPU và chuẩn hóa tham số infer."""
+
+    def __init__(self, tts_instance: Any = None, backend: Optional[str] = None) -> None:
+        self._lock = threading.Lock()
+        self.backend = backend or "auto"
+
+        if tts_instance is not None:
+            self.tts = tts_instance
+        else:
+            from vieneu import Vieneu
+
+            kwargs: Dict[str, Any] = {}
+            if backend in ("pytorch", "onnx"):
+                kwargs["backend"] = backend
+            print(f"⏳ Đang nạp mô hình VieNeu-TTS (backend={self.backend})...")
+            self.tts = Vieneu(**kwargs)
+
+        self.sample_rate: int = int(getattr(self.tts, "sample_rate", SAMPLE_RATE) or SAMPLE_RATE)
+        self._infer_params = set(inspect.signature(self.tts.infer).parameters.keys())
+        self.device_label = self._detect_device()
+        self.voices = self._load_voices()
+        self.default_voice = self._pick_default_voice()
+
+    def _detect_device(self) -> str:
+        if self.backend == "onnx":
+            return "CPU (ONNX)"
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                return f"GPU ({torch.cuda.get_device_name(0)})"
+        except Exception:
+            pass
+        return "CPU"
+
+    def _load_voices(self) -> List[Dict[str, str]]:
+        """Lấy danh sách giọng preset và tách đúng cặp (label, voice_id)."""
+        voices: List[Dict[str, str]] = []
+        raw_list = []
+        try:
+            raw_list = self.tts.list_preset_voices() or []
+        except Exception:
+            raw_list = []
+
+        preset_keys = set(getattr(self.tts, "_preset_voices", {}).keys())
+
+        for item in raw_list:
+            vid = ""
+            label = ""
+            if isinstance(item, (tuple, list)) and len(item) >= 2:
+                a, b = str(item[0]), str(item[1])
+                if preset_keys:
+                    if b in preset_keys:
+                        label, vid = a, b
+                    elif a in preset_keys:
+                        vid, label = a, b
+                    else:
+                        label, vid = a, b
+                else:
+                    # Mặc định SDK VieNeu v3 trả về (label_dài, voice_id)
+                    label, vid = (a, b) if len(a) >= len(b) else (b, a)
+            elif isinstance(item, dict):
+                vid = str(item.get("id") or item.get("name") or "")
+                label = str(item.get("label") or item.get("description") or vid)
+            else:
+                vid = str(item)
+                label = vid
+
+            if vid:
+                voices.append({"id": vid, "label": label, "region": detect_region(label)})
+
+        if not voices and preset_keys:
+            for vid in sorted(preset_keys):
+                voices.append({"id": vid, "label": vid, "region": "Khác"})
+
+        return voices
+
+    def _pick_default_voice(self) -> str:
+        ids = [v["id"] for v in self.voices]
+        for preferred in ("Hải Đăng", "Quốc Tuấn", "Minh Quân", "Thiện Minh"):
+            if preferred in ids:
+                return preferred
+        return ids[0] if ids else ""
+
+    def synthesize(
+        self,
+        text: str,
+        voice: str,
+        temperature: float = 0.8,
+        silence_p: float = 0.25,
+        crossfade_p: float = 0.05,
+        top_p: float = 0.95,
+        repetition_penalty: float = 1.1,
+    ) -> np.ndarray:
+        """Gọi tts.infer an toàn luồng và chỉ truyền các tham số mà phiên bản SDK hỗ trợ."""
+        candidate_kwargs: Dict[str, Any] = {
+            "text": text,
+            "voice": voice or self.default_voice,
+            "temperature": float(temperature),
+            "silence_p": float(silence_p),
+            "crossfade_p": float(crossfade_p),
+            "top_p": float(top_p),
+            "repetition_penalty": float(repetition_penalty),
+        }
+        call_kwargs = {
+            k: v for k, v in candidate_kwargs.items() if k in self._infer_params
+        }
+        with self._lock:
+            wav = self.tts.infer(**call_kwargs)
+        return np.asarray(wav, dtype=np.float32)
+
+    def save_wav(self, wav: np.ndarray, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.tts.save(wav, str(path))
+
+
+# ==============================================================================
+# PYDANTIC SCHEMAS & FASTAPI BACKEND
+# ==============================================================================
+class SegmentItem(BaseModel):
+    id: Optional[str] = None
+    name: str = "doan"
+    text: str = ""
+    voice: Optional[str] = ""
+    temp: float = Field(default=0.8, ge=0.05, le=2.0)
+    pause: float = Field(default=0.7, ge=0.0, le=15.0)
+
+
+class PreviewRequest(BaseModel):
+    text: str
+    voice: Optional[str] = ""
+    temperature: float = Field(default=0.8, ge=0.05, le=2.0)
+    silence_p: float = Field(default=0.25, ge=0.0, le=5.0)
+    crossfade_p: float = Field(default=0.05, ge=0.0, le=1.0)
+    top_p: float = Field(default=0.95, ge=0.05, le=1.0)
+    repetition_penalty: float = Field(default=1.1, ge=1.0, le=2.5)
+    clean_markdown: bool = True
+
+
+class RenderRequest(BaseModel):
+    mode: str = "full"
+    project_name: str = "vieneu_project"
+    default_voice: Optional[str] = ""
+    silence_p: float = Field(default=0.25, ge=0.0, le=5.0)
+    crossfade_p: float = Field(default=0.05, ge=0.0, le=1.0)
+    top_p: float = Field(default=0.95, ge=0.05, le=1.0)
+    repetition_penalty: float = Field(default=1.1, ge=1.0, le=2.5)
+    clean_markdown: bool = True
+    full_text: str = ""
+    full_temp: float = Field(default=0.8, ge=0.05, le=2.0)
+    auto_split_paragraphs: bool = True
+    paragraph_pause: float = Field(default=0.7, ge=0.0, le=15.0)
+    segments: List[SegmentItem] = Field(default_factory=list)
+
+
+def create_app(engine: VieNeuEngine, output_dir: Path) -> FastAPI:
+    """Khởi tạo ứng dụng FastAPI phục vụ SPA, preview từng đoạn và render job nền."""
+    app = FastAPI(title="VieNeu-TTS Studio")
+    output_dir = output_dir.resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    preview_dir = output_dir / "previews"
+    preview_dir.mkdir(parents=True, exist_ok=True)
+
+    jobs: Dict[str, Dict[str, Any]] = {}
+    jobs_lock = threading.Lock()
+
+    @app.get("/", response_class=HTMLResponse)
+    async def index() -> HTMLResponse:
+        return HTMLResponse(content=HTML_TEMPLATE)
+
+    @app.get("/api/info")
+    async def get_info() -> Dict[str, Any]:
+        return {
+            "device": engine.device_label,
+            "sample_rate": engine.sample_rate,
+            "voices": engine.voices,
+            "default_voice": engine.default_voice,
+            "sample_segments": SAMPLE_SEGMENTS,
+        }
+
+    @app.post("/api/preview-segment")
+    def preview_segment(req: PreviewRequest) -> Dict[str, Any]:
+        text = clean_markdown_text(req.text) if req.clean_markdown else req.text.strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="Văn bản nghe thử đang trống.")
+
+        voice = req.voice or engine.default_voice
+        t0 = time.time()
+        try:
+            wav = engine.synthesize(
+                text=text,
+                voice=voice,
+                temperature=req.temperature,
+                silence_p=req.silence_p,
+                crossfade_p=req.crossfade_p,
+                top_p=req.top_p,
+                repetition_penalty=req.repetition_penalty,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Lỗi sinh giọng: {exc}") from exc
+
+        elapsed = round(time.time() - t0, 2)
+        duration = round(len(wav) / float(engine.sample_rate), 1)
+        filename = f"preview_{uuid.uuid4().hex[:10]}.wav"
+        engine.save_wav(wav, preview_dir / filename)
+
+        return {
+            "audio_url": f"/api/files/previews/{filename}",
+            "duration": duration,
+            "elapsed": elapsed,
+            "voice": voice,
+        }
+
+    @app.post("/api/render")
+    async def start_render(req: RenderRequest) -> Dict[str, str]:
+        tasks: List[Dict[str, Any]] = []
+        default_voice = req.default_voice or engine.default_voice
+
+        if req.mode == "segments":
+            for idx, seg in enumerate(req.segments, start=1):
+                txt = clean_markdown_text(seg.text) if req.clean_markdown else seg.text.strip()
+                if not txt:
+                    continue
+                tasks.append(
+                    {
+                        "name": seg.name.strip() or f"{idx:02d}_doan_{idx}",
+                        "text": txt,
+                        "voice": seg.voice or default_voice,
+                        "temp": seg.temp,
+                        "pause": seg.pause,
+                    }
+                )
+        else:
+            raw = req.full_text.strip()
+            if req.auto_split_paragraphs:
+                blocks = [b.strip() for b in re.split(r"\n\s*\n", raw) if b.strip()]
+            else:
+                blocks = [raw] if raw else []
+            for idx, blk in enumerate(blocks, start=1):
+                txt = clean_markdown_text(blk) if req.clean_markdown else blk.strip()
+                if not txt:
+                    continue
+                tasks.append(
+                    {
+                        "name": f"{idx:02d}_doan_{idx}",
+                        "text": txt,
+                        "voice": default_voice,
+                        "temp": req.full_temp,
+                        "pause": 0.3 if idx == len(blocks) else req.paragraph_pause,
+                    }
+                )
+
+        if not tasks:
+            raise HTTPException(status_code=400, detail="Không có đoạn văn bản hợp lệ nào để đọc.")
+
+        job_id = f"job_{time.strftime('%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        project_slug = slugify(req.project_name, fallback="vieneu_project")
+        job_dir = output_dir / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+
+        job_state: Dict[str, Any] = {
+            "job_id": job_id,
+            "status": "running",
+            "total": len(tasks),
+            "completed": 0,
+            "current_name": tasks[0]["name"],
+            "started_at": time.time(),
+            "elapsed": 0.0,
+            "error": None,
+            "total_audio_duration": 0.0,
+            "full_audio_url": None,
+            "full_filename": None,
+            "zip_url": None,
+            "zip_filename": None,
+            "segments": [],
+        }
+        with jobs_lock:
+            jobs[job_id] = job_state
+
+        def _worker() -> None:
             try:
-                proc.wait(timeout=3)
-            except Exception:
-                proc.kill()
+                all_chunks: List[np.ndarray] = []
+                seg_results: List[Dict[str, Any]] = []
+                saved_files: List[Path] = []
 
-    atexit.register(_cleanup)
+                for idx, item in enumerate(tasks, start=1):
+                    with jobs_lock:
+                        job_state["current_name"] = item["name"]
+                        job_state["elapsed"] = round(time.time() - job_state["started_at"], 2)
 
-    url_holder: Dict[str, Optional[str]] = {"url": None}
-    found_event = threading.Event()
-    pattern = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+                    wav = engine.synthesize(
+                        text=item["text"],
+                        voice=item["voice"],
+                        temperature=item["temp"],
+                        silence_p=req.silence_p,
+                        crossfade_p=req.crossfade_p,
+                        top_p=req.top_p,
+                        repetition_penalty=req.repetition_penalty,
+                    )
+                    seg_slug = slugify(item["name"], fallback=f"doan_{idx:02d}")
+                    seg_filename = f"{idx:02d}_{seg_slug}.wav"
+                    seg_path = job_dir / seg_filename
+                    engine.save_wav(wav, seg_path)
+                    saved_files.append(seg_path)
 
-    def _read_logs() -> None:
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            match = pattern.search(line)
-            if match and not url_holder["url"]:
-                url_holder["url"] = match.group(0)
-                found_event.set()
+                    all_chunks.append(wav)
+                    if item["pause"] > 0:
+                        pause_samples = int(engine.sample_rate * float(item["pause"]))
+                        if pause_samples > 0:
+                            all_chunks.append(np.zeros(pause_samples, dtype=wav.dtype))
 
-    threading.Thread(target=_read_logs, daemon=True).start()
-    found_event.wait(timeout=timeout)
-    return url_holder["url"]
+                    seg_results.append(
+                        {
+                            "name": item["name"],
+                            "filename": seg_filename,
+                            "voice": item["voice"],
+                            "temp": item["temp"],
+                            "duration": round(len(wav) / float(engine.sample_rate), 1),
+                            "audio_url": f"/api/files/{job_id}/{seg_filename}",
+                        }
+                    )
+                    with jobs_lock:
+                        job_state["completed"] = idx
+                        job_state["elapsed"] = round(time.time() - job_state["started_at"], 2)
+                        job_state["segments"] = list(seg_results)
+
+                full_wav = np.concatenate(all_chunks)
+                full_filename = f"{project_slug}_full.wav"
+                full_path = job_dir / full_filename
+                engine.save_wav(full_wav, full_path)
+
+                # Lưu kèm bản sao kịch bản JSON và nén toàn bộ file lẻ vào gói ZIP
+                script_backup_path = job_dir / f"{project_slug}_script.json"
+                script_backup_path.write_text(
+                    json.dumps(
+                        {
+                            "project_name": req.project_name,
+                            "default_voice": default_voice,
+                            "segments": tasks,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+
+                zip_filename = f"{project_slug}_segments.zip"
+                zip_path = job_dir / zip_filename
+                with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    for fp in saved_files:
+                        zf.write(fp, arcname=fp.name)
+                    zf.write(full_path, arcname=full_path.name)
+                    zf.write(script_backup_path, arcname=script_backup_path.name)
+
+                with jobs_lock:
+                    job_state["status"] = "done"
+                    job_state["elapsed"] = round(time.time() - job_state["started_at"], 2)
+                    job_state["total_audio_duration"] = round(
+                        len(full_wav) / float(engine.sample_rate), 1
+                    )
+                    job_state["full_audio_url"] = f"/api/files/{job_id}/{full_filename}"
+                    job_state["full_filename"] = full_filename
+                    job_state["zip_url"] = f"/api/files/{job_id}/{zip_filename}"
+                    job_state["zip_filename"] = zip_filename
+            except Exception as exc:
+                with jobs_lock:
+                    job_state["status"] = "error"
+                    job_state["error"] = str(exc)
+                    job_state["elapsed"] = round(time.time() - job_state["started_at"], 2)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"job_id": job_id}
+
+    @app.get("/api/jobs/{job_id}")
+    async def get_job_status(job_id: str) -> Dict[str, Any]:
+        with jobs_lock:
+            job = jobs.get(job_id)
+            if not job:
+                raise HTTPException(status_code=404, detail="Không tìm thấy tiến trình render.")
+            snapshot = dict(job)
+            if snapshot["status"] == "running":
+                snapshot["elapsed"] = round(time.time() - snapshot["started_at"], 2)
+            return snapshot
+
+    @app.get("/api/files/{folder}/{filename}")
+    async def serve_file(folder: str, filename: str) -> FileResponse:
+        if any(sep in part for part in (folder, filename) for sep in ("/", "\\", "..")):
+            raise HTTPException(status_code=400, detail="Đường dẫn không hợp lệ.")
+        target = (output_dir / folder / filename).resolve()
+        if not target.is_file() or not target.is_relative_to(output_dir):
+            raise HTTPException(status_code=404, detail="Không tìm thấy file âm thanh.")
+        media = "application/zip" if target.suffix.lower() == ".zip" else "audio/wav"
+        return FileResponse(path=str(target), media_type=media, filename=target.name)
+
+    return app
 
 
 # ==============================================================================
