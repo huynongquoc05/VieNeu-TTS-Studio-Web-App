@@ -22,12 +22,14 @@ import os
 import platform
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import threading
 import time
 import urllib.request
+from urllib.parse import urlparse
 import uuid
 import zipfile
 from pathlib import Path
@@ -39,540 +41,41 @@ from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
 # ==============================================================================
-# CẤU HÌNH MẶC ĐỊNH
+# TUNNEL CÔNG KHAI (CLOUDFLARE HTTP2 / PINGGY / LOCALHOST.RUN / NGROK)
 # ==============================================================================
-SAMPLE_RATE = 48000
-DEFAULT_OUTPUT_DIR = Path(
-    "/kaggle/working/vieneu_studio_outputs"
-    if os.path.exists("/kaggle/working")
-    else "./vieneu_studio_outputs"
-)
-
-# Kịch bản mẫu sẵn (để test nhanh giao diện Chia đoạn ngay sau khi bật web)
-SAMPLE_SEGMENTS = [
-    {
-        "name": "01_hook",
-        "voice": "",
-        "temp": 0.8,
-        "pause": 0.8,
-        "text": (
-            "Khi nhắc đến những nhân vật sở hữu nội lực khủng khiếp nhất trong Thiên Long Bát Bộ... "
-            "phần lớn độc giả sẽ nghĩ ngay đến Hư Trúc. Thế nhưng... có một nhân vật khác, "
-            "mà nếu chỉ xét riêng về nội lực, liệu người đó có thực sự vượt qua cả Hư Trúc hay không? "
-            "Không ai khác... đó chính là Đoàn Dự!"
-        ),
-    },
-    {
-        "name": "02_cao_trao_tieu_phong",
-        "voice": "",
-        "temp": 0.85,
-        "pause": 0.9,
-        "text": (
-            "Bằng chứng thuyết phục nhất mà Kim Dung để lại... chính Tiêu Phong đã phải ngầm thừa nhận "
-            "nội lực của Đoàn Dự vượt qua cả mình! Ông tự nhẩm tính: chạy mười mấy dặm thì ông thắng, "
-            "ba bốn mươi dặm thì khó nói, còn kéo dài đến sáu mươi dặm... người thua chắc chắn là Tiêu Phong!"
-        ),
-    },
-    {
-        "name": "03_ket_outro",
-        "voice": "",
-        "temp": 0.8,
-        "pause": 0.3,
-        "text": (
-            "Còn bạn, bạn nghĩ sao về màn so kè này? Hãy để lại quan điểm ở phần bình luận bên dưới "
-            "để chúng ta cùng bàn luận nhé!"
-        ),
-    },
-]
+_ACTIVE_TUNNEL_PROCS: List[subprocess.Popen] = []
 
 
-# ==============================================================================
-# XỬ LÝ VĂN BẢN & ENGINE VIENEU-TTS
-# ==============================================================================
-def clean_markdown_text(text: str) -> str:
-    """Loại bỏ ký tự định dạng Markdown phổ biến mà vẫn giữ nguyên thẻ cảm xúc [cười], [thở dài]..."""
-    lines = []
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        # Bỏ dòng kẻ ngang Markdown (---, ===, ***)
-        if re.fullmatch(r"[-=*_]{3,}", line):
-            continue
-        # Bỏ tiêu đề (#, ##, ###)
-        line = re.sub(r"^#{1,6}\s+", "", line)
-        # Bỏ dấu đầu dòng (- , * , • )
-        line = re.sub(r"^[-*•]\s+", "", line)
-        # Bỏ in đậm / in nghiêng / inline code (**text**, __text__, `text`)
-        line = re.sub(r"\*\*(.*?)\*\*", r"\1", line)
-        line = re.sub(r"__(.*?)__", r"\1", line)
-        line = re.sub(r"`(.*?)`", r"\1", line)
-        # Xóa dấu * lẻ còn sót
-        line = line.replace("*", "")
-        line = re.sub(r"\s+", " ", line).strip()
-        lines.append(line)
-    # Giữ nguyên cấu trúc dòng trống để hỗ trợ tách đoạn
-    cleaned = "\n".join(lines)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
-    return cleaned
-
-
-def split_text_to_paragraphs(text: str) -> List[str]:
-    """Tách văn bản dài thành các đoạn theo dòng trống (hoặc theo từng dòng nếu không có dòng trống)."""
-    blocks = [b.strip() for b in re.split(r"\n\s*\n", text.strip()) if b.strip()]
-    if len(blocks) <= 1:
-        blocks = [line.strip() for line in text.splitlines() if line.strip()]
-    return blocks
-
-
-def sanitize_filename(name: str, fallback: str = "segment") -> str:
-    """Chuẩn hóa tên file an toàn cho mọi hệ điều hành."""
-    safe = re.sub(r"[^\w\-]+", "_", name.strip(), flags=re.UNICODE).strip("_")
-    return safe[:60] if safe else fallback
-
-
-class VieNeuEngine:
-    """Quản lý mô hình VieNeu-TTS an toàn luồng (thread-safe) cho Web API."""
-
-    def __init__(self, tts_instance: Any = None, backend: Optional[str] = None):
-        self._lock = threading.Lock()
-        self.backend = backend or "auto"
-        self.tts = tts_instance
-        self._infer_params: Optional[set] = None
-
-        if self.tts is None:
-            self._load_model()
-        else:
-            self._inspect_infer()
-
-    def _load_model(self) -> None:
-        from vieneu import Vieneu
-
-        print(f"⏳ Đang khởi tạo VieNeu-TTS v3 Turbo (backend={self.backend})...")
-        t0 = time.time()
-        kwargs: Dict[str, Any] = {}
-        if self.backend and self.backend != "auto":
-            kwargs["backend"] = self.backend
-        self.tts = Vieneu(**kwargs)
-        self._inspect_infer()
-        print(f"✅ Đã nạp xong VieNeu-TTS sau {time.time() - t0:.2f}s")
-
-    def _inspect_infer(self) -> None:
-        """Kiểm tra danh sách tham số mà phiên bản SDK vieneu hiện tại hỗ trợ."""
-        try:
-            sig = inspect.signature(self.tts.infer)
-            self._infer_params = set(sig.parameters.keys())
-        except Exception:
-            self._infer_params = None
-
-    def get_device_info(self) -> str:
-        try:
-            import torch
-            if torch.cuda.is_available() and self.backend != "onnx":
-                return f"CUDA ({torch.cuda.get_device_name(0)})"
-        except Exception:
-            pass
-        return f"CPU ({self.backend})"
-
-    def list_voices(self) -> List[Dict[str, str]]:
-        """Lấy danh sách giọng preset chuẩn (xử lý an toàn tuple (label, voice_id) của VieNeu SDK)."""
-        raw_voices = self.tts.list_preset_voices()
-        preset_keys = set(getattr(self.tts, "_preset_voices", {}).keys())
-        voices: List[Dict[str, str]] = []
-
-        for item in raw_voices:
-            if isinstance(item, (tuple, list)) and len(item) >= 2:
-                first, second = str(item[0]), str(item[1])
-                # Đảm bảo voice_id khớp đúng khóa trong _preset_voices nếu có
-                if preset_keys and first in preset_keys and second not in preset_keys:
-                    voice_id, label = first, second
-                else:
-                    label, voice_id = first, second
-            elif isinstance(item, dict):
-                voice_id = str(item.get("id") or item.get("name") or "")
-                label = str(item.get("label") or voice_id)
-            else:
-                voice_id = label = str(item)
-
-            # Phân loại nhanh nhãn hiển thị (featured / miền)
-            featured = "⭐" in label
-            region = "Khác"
-            if "Bắc" in label:
-                region = "Bắc"
-            elif "Trung" in label:
-                region = "Trung"
-            elif "Nam" in label:
-                region = "Nam"
-
-            voices.append({
-                "id": voice_id,
-                "label": label,
-                "region": region,
-                "featured": "1" if featured else "0",
-            })
-
-        return voices
-
-    def synthesize(
-        self,
-        text: str,
-        voice: str,
-        temperature: float = 0.8,
-        silence_p: float = 0.25,
-        crossfade_p: float = 0.05,
-        top_p: float = 0.95,
-        repetition_penalty: float = 1.1,
-        max_chars: int = 256,
-    ) -> np.ndarray:
-        """Sinh audio 48kHz cho 1 đoạn văn bản với khóa đồng bộ tránh xung đột GPU."""
-        candidate_kwargs: Dict[str, Any] = {
-            "text": text,
-            "voice": voice,
-            "temperature": float(temperature),
-            "silence_p": float(silence_p),
-            "crossfade_p": float(crossfade_p),
-            "top_p": float(top_p),
-            "repetition_penalty": float(repetition_penalty),
-            "max_chars": int(max_chars),
-        }
-
-        # Lọc các tham số hợp lệ theo phiên bản SDK hiện có
-        if self._infer_params is not None and "kwargs" not in self._infer_params:
-            call_kwargs = {
-                k: v for k, v in candidate_kwargs.items() if k in self._infer_params
-            }
-        else:
-            call_kwargs = candidate_kwargs
-
-        with self._lock:
-            wav = self.tts.infer(**call_kwargs)
-        return np.asarray(wav)
-
-    def save_wav(self, wav: np.ndarray, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.tts.save(wav, str(path))
-
-
-def make_silence(seconds: float, ref_wav: np.ndarray, sr: int = SAMPLE_RATE) -> np.ndarray:
-    """Tạo mảng khoảng lặng khớp chính xác số kênh và dtype của audio đầu ra."""
-    n_samples = max(0, int(round(sr * max(0.0, seconds))))
-    if ref_wav.ndim == 2:
-        return np.zeros((n_samples, ref_wav.shape[1]), dtype=ref_wav.dtype)
-    return np.zeros((n_samples,), dtype=ref_wav.dtype)
-
-
-# ==============================================================================
-# PYDANTIC SCHEMAS CHO API
-# ==============================================================================
-class SegmentItem(BaseModel):
-    id: str = Field(default="")
-    name: str = Field(default="segment")
-    text: str = Field(default="")
-    voice: str = Field(default="")  # Rỗng = kế thừa giọng mặc định
-    temp: float = Field(default=0.8, ge=0.1, le=1.5)
-    pause: float = Field(default=0.7, ge=0.0, le=10.0)
-
-
-class PreviewSegmentRequest(BaseModel):
-    text: str
-    voice: str
-    temperature: float = Field(default=0.8, ge=0.1, le=1.5)
-    silence_p: float = Field(default=0.25, ge=0.0, le=3.0)
-    crossfade_p: float = Field(default=0.05, ge=0.0, le=0.5)
-    top_p: float = Field(default=0.95, ge=0.1, le=1.0)
-    repetition_penalty: float = Field(default=1.1, ge=1.0, le=2.0)
-    clean_markdown: bool = Field(default=True)
-
-
-class RenderRequest(BaseModel):
-    mode: str = Field(default="full")  # "full" hoặc "segments"
-    project_name: str = Field(default="vieneu_project")
-    default_voice: str
-    silence_p: float = Field(default=0.25, ge=0.0, le=3.0)
-    crossfade_p: float = Field(default=0.05, ge=0.0, le=0.5)
-    top_p: float = Field(default=0.95, ge=0.1, le=1.0)
-    repetition_penalty: float = Field(default=1.1, ge=1.0, le=2.0)
-    clean_markdown: bool = Field(default=True)
-
-    # Tham số cho chế độ Dán toàn bộ (full)
-    full_text: str = Field(default="")
-    full_temp: float = Field(default=0.8, ge=0.1, le=1.5)
-    auto_split_paragraphs: bool = Field(default=True)
-    paragraph_pause: float = Field(default=0.7, ge=0.0, le=10.0)
-
-    # Tham số cho chế độ Chia đoạn (segments)
-    segments: List[SegmentItem] = Field(default_factory=list)
-
-
-# ==============================================================================
-# KHỞI TẠO FASTAPI APP & QUẢN LÝ JOB NỀN
-# ==============================================================================
-def create_app(engine: VieNeuEngine, output_dir: Path = DEFAULT_OUTPUT_DIR) -> FastAPI:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    app = FastAPI(title="VieNeu-TTS Studio", version="1.0.0")
-
-    jobs: Dict[str, Dict[str, Any]] = {}
-    jobs_lock = threading.Lock()
-    voices_cache = engine.list_voices()
-
-    # Chọn giọng mặc định ưu tiên Hải Đăng -> Quốc Tuấn -> giọng đầu tiên
-    default_voice_id = voices_cache[0]["id"] if voices_cache else ""
-    for preferred in ("Hải Đăng", "Quốc Tuấn", "Thiện Minh"):
-        if any(v["id"] == preferred for v in voices_cache):
-            default_voice_id = preferred
-            break
-
-    @app.get("/", response_class=HTMLResponse)
-    async def index() -> str:
-        return HTML_TEMPLATE
-
-    @app.get("/api/info")
-    async def get_info() -> Dict[str, Any]:
-        return {
-            "voices": voices_cache,
-            "default_voice": default_voice_id,
-            "device": engine.get_device_info(),
-            "sample_rate": SAMPLE_RATE,
-            "sample_segments": SAMPLE_SEGMENTS,
-        }
-
-    @app.post("/api/preview-segment")
-    async def preview_segment(req: PreviewSegmentRequest) -> Dict[str, Any]:
-        text = clean_markdown_text(req.text) if req.clean_markdown else req.text.strip()
-        if not text:
-            raise HTTPException(status_code=400, detail="Văn bản đoạn này đang trống.")
-
-        preview_id = f"preview_{uuid.uuid4().hex[:10]}"
-        job_dir = output_dir / preview_id
-        job_dir.mkdir(parents=True, exist_ok=True)
-
-        t0 = time.time()
-        try:
-            wav = engine.synthesize(
-                text=text,
-                voice=req.voice,
-                temperature=req.temperature,
-                silence_p=req.silence_p,
-                crossfade_p=req.crossfade_p,
-                top_p=req.top_p,
-                repetition_penalty=req.repetition_penalty,
-            )
-            filename = "preview.wav"
-            engine.save_wav(wav, job_dir / filename)
-            elapsed = time.time() - t0
-            duration = len(wav) / SAMPLE_RATE
-            return {
-                "audio_url": f"/api/files/{preview_id}/{filename}?t={int(time.time()*1000)}",
-                "duration": round(duration, 2),
-                "elapsed": round(elapsed, 2),
-                "filename": filename,
-            }
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Lỗi sinh giọng: {exc}")
-
-    @app.post("/api/render")
-    async def start_render(req: RenderRequest) -> Dict[str, Any]:
-        # Chuẩn hóa danh sách đoạn cần chạy theo chế độ người dùng chọn
-        tasks: List[Dict[str, Any]] = []
-        if req.mode == "full":
-            raw = clean_markdown_text(req.full_text) if req.clean_markdown else req.full_text.strip()
-            if not raw:
-                raise HTTPException(status_code=400, detail="Vui lòng dán văn bản trước khi tạo giọng đọc.")
-            if req.auto_split_paragraphs:
-                paragraphs = split_text_to_paragraphs(raw)
-                for idx, para in enumerate(paragraphs, start=1):
-                    tasks.append({
-                        "id": f"p_{idx}",
-                        "name": f"{idx:02d}_doan_{idx}",
-                        "text": para,
-                        "voice": req.default_voice,
-                        "temp": req.full_temp,
-                        "pause": req.paragraph_pause if idx < len(paragraphs) else 0.25,
-                    })
-            else:
-                tasks.append({
-                    "id": "full_1",
-                    "name": "01_toan_bo",
-                    "text": raw,
-                    "voice": req.default_voice,
-                    "temp": req.full_temp,
-                    "pause": 0.25,
-                })
-        else:
-            for idx, seg in enumerate(req.segments, start=1):
-                txt = clean_markdown_text(seg.text) if req.clean_markdown else seg.text.strip()
-                if not txt:
-                    continue
-                tasks.append({
-                    "id": seg.id or f"seg_{idx}",
-                    "name": sanitize_filename(seg.name, f"{idx:02d}_doan_{idx}"),
-                    "text": txt,
-                    "voice": seg.voice.strip() or req.default_voice,
-                    "temp": seg.temp,
-                    "pause": seg.pause,
-                })
-            if not tasks:
-                raise HTTPException(status_code=400, detail="Không có đoạn nào chứa nội dung văn bản.")
-
-        job_id = f"job_{time.strftime('%H%M%S')}_{uuid.uuid4().hex[:6]}"
-        job_dir = output_dir / job_id
-        job_dir.mkdir(parents=True, exist_ok=True)
-
-        job_state: Dict[str, Any] = {
-            "job_id": job_id,
-            "project_name": sanitize_filename(req.project_name, "vieneu_project"),
-            "status": "running",
-            "total": len(tasks),
-            "completed": 0,
-            "current_name": tasks[0]["name"],
-            "started_at": time.time(),
-            "elapsed": 0.0,
-            "total_audio_duration": 0.0,
-            "full_audio_url": None,
-            "full_filename": None,
-            "zip_url": None,
-            "zip_filename": None,
-            "segments": [],
-            "error": None,
-        }
-
-        with jobs_lock:
-            jobs[job_id] = job_state
-
-        def _worker() -> None:
-            t_start = time.time()
-            stitched_parts: List[np.ndarray] = []
-            saved_files: List[Path] = []
-            seg_results: List[Dict[str, Any]] = []
-
+def _cleanup_tunnels() -> None:
+    """Dọn dẹp toàn bộ tiến trình tunnel đang chạy khi thoát hoặc khởi chạy lại."""
+    while _ACTIVE_TUNNEL_PROCS:
+        proc = _ACTIVE_TUNNEL_PROCS.pop()
+        if proc.poll() is None:
+            proc.terminate()
             try:
-                for idx, item in enumerate(tasks, start=1):
-                    with jobs_lock:
-                        jobs[job_id]["current_name"] = item["name"]
-                        jobs[job_id]["elapsed"] = round(time.time() - t_start, 2)
-
-                    t_seg = time.time()
-                    wav = engine.synthesize(
-                        text=item["text"],
-                        voice=item["voice"],
-                        temperature=item["temp"],
-                        silence_p=req.silence_p,
-                        crossfade_p=req.crossfade_p,
-                        top_p=req.top_p,
-                        repetition_penalty=req.repetition_penalty,
-                    )
-                    seg_elapsed = time.time() - t_seg
-                    seg_dur = len(wav) / SAMPLE_RATE
-
-                    seg_filename = f"{idx:02d}_{sanitize_filename(item['name'])}.wav"
-                    seg_path = job_dir / seg_filename
-                    engine.save_wav(wav, seg_path)
-                    saved_files.append(seg_path)
-
-                    stitched_parts.append(wav)
-                    if item["pause"] > 0:
-                        stitched_parts.append(make_silence(item["pause"], wav))
-
-                    seg_results.append({
-                        "id": item["id"],
-                        "index": idx,
-                        "name": item["name"],
-                        "voice": item["voice"],
-                        "temp": item["temp"],
-                        "pause": item["pause"],
-                        "duration": round(seg_dur, 2),
-                        "elapsed": round(seg_elapsed, 2),
-                        "filename": seg_filename,
-                        "audio_url": f"/api/files/{job_id}/{seg_filename}",
-                    })
-
-                    with jobs_lock:
-                        jobs[job_id]["completed"] = idx
-                        jobs[job_id]["segments"] = list(seg_results)
-                        jobs[job_id]["elapsed"] = round(time.time() - t_start, 2)
-
-                # Ghép file tổng
-                full_wav = np.concatenate(stitched_parts, axis=0)
-                total_dur = len(full_wav) / SAMPLE_RATE
-                proj = sanitize_filename(req.project_name, "vieneu_project")
-                full_filename = f"{proj}_FULL.wav"
-                full_path = job_dir / full_filename
-                engine.save_wav(full_wav, full_path)
-
-                # Lưu kèm file script JSON để dễ tái sử dụng sau này
-                meta_path = job_dir / f"{proj}_script.json"
-                meta_path.write_text(
-                    json.dumps(
-                        {
-                            "project_name": req.project_name,
-                            "default_voice": req.default_voice,
-                            "silence_p": req.silence_p,
-                            "crossfade_p": req.crossfade_p,
-                            "segments": tasks,
-                        },
-                        ensure_ascii=False,
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
-
-                # Đóng gói ZIP (gồm file tổng + các đoạn lẻ + script JSON)
-                zip_filename = f"{proj}_bundle.zip"
-                zip_path = job_dir / zip_filename
-                with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                    zf.write(full_path, arcname=full_filename)
-                    zf.write(meta_path, arcname=meta_path.name)
-                    for fp in saved_files:
-                        zf.write(fp, arcname=f"segments/{fp.name}")
-
-                total_elapsed = time.time() - t_start
-                with jobs_lock:
-                    jobs[job_id].update({
-                        "status": "done",
-                        "elapsed": round(total_elapsed, 2),
-                        "total_audio_duration": round(total_dur, 2),
-                        "full_filename": full_filename,
-                        "full_audio_url": f"/api/files/{job_id}/{full_filename}",
-                        "zip_filename": zip_filename,
-                        "zip_url": f"/api/files/{job_id}/{zip_filename}",
-                    })
-            except Exception as exc:
-                with jobs_lock:
-                    jobs[job_id].update({
-                        "status": "error",
-                        "error": str(exc),
-                        "elapsed": round(time.time() - t_start, 2),
-                    })
-
-        threading.Thread(target=_worker, daemon=True).start()
-        return {"job_id": job_id, "total": len(tasks)}
-
-    @app.get("/api/jobs/{job_id}")
-    async def get_job_status(job_id: str) -> Dict[str, Any]:
-        with jobs_lock:
-            job = jobs.get(job_id)
-            if not job:
-                raise HTTPException(status_code=404, detail="Không tìm thấy tiến trình render.")
-            snapshot = dict(job)
-        if snapshot["status"] == "running":
-            snapshot["elapsed"] = round(time.time() - snapshot["started_at"], 2)
-        return snapshot
-
-    @app.get("/api/files/{job_id}/{filename}")
-    async def serve_file(job_id: str, filename: str) -> FileResponse:
-        # Chặn path traversal
-        safe_job = Path(job_id).name
-        safe_file = Path(filename).name
-        target = (output_dir / safe_job / safe_file).resolve()
-        if not str(target).startswith(str(output_dir.resolve())) or not target.is_file():
-            raise HTTPException(status_code=404, detail="File không tồn tại.")
-        media = "application/zip" if safe_file.endswith(".zip") else "audio/wav"
-        return FileResponse(path=str(target), media_type=media, filename=safe_file)
-
-    return app
+                proc.wait(timeout=3)
+            except Exception:
+                proc.kill()
 
 
-# ==============================================================================
-# CLOUDFLARE QUICK TUNNEL (TỰ TẢI BINARY & XUẤT LINK CÔNG KHAI)
-# ==============================================================================
+atexit.register(_cleanup_tunnels)
+
+
+def _wait_dns_ready(url: str, timeout: float = 15.0) -> bool:
+    """Chờ bản ghi DNS của tunnel được tạo thực sự để tránh trình duyệt dính cache NXDOMAIN."""
+    host = urlparse(url).hostname
+    if not host:
+        return False
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            socket.getaddrinfo(host, 443)
+            return True
+        except socket.gaierror:
+            time.sleep(0.8)
+    return False
+
+
 def ensure_cloudflared() -> str:
     """Tìm binary cloudflared có sẵn hoặc tự tải bản chính thức vào /tmp."""
     existing = shutil.which("cloudflared")
@@ -599,13 +102,164 @@ def ensure_cloudflared() -> str:
     return str(local_bin)
 
 
-def start_cloudflare_tunnel(port: int, timeout: float = 25.0) -> Optional[str]:
-    """Khởi chạy Cloudflare Quick Tunnel trỏ về cổng cục bộ và trả về URL công khai."""
+def start_cloudflare_tunnel(port: int, timeout: float = 35.0) -> Optional[str]:
+    """Khởi chạy Cloudflare Quick Tunnel qua HTTP/2 (ổn định hơn QUIC trên Kaggle) và chờ DNS sẵn sàng."""
     try:
         bin_path = ensure_cloudflared()
     except Exception as exc:
         print(f"⚠️ Không thể khởi động Cloudflare Tunnel: {exc}")
         return None
+
+    proc = subprocess.Popen(
+        [
+            bin_path,
+            "tunnel",
+            "--url",
+            f"http://127.0.0.1:{port}",
+            "--protocol",
+            "http2",
+            "--no-autoupdate",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    _ACTIVE_TUNNEL_PROCS.append(proc)
+
+    state_box: Dict[str, Any] = {"url": None, "registered": False, "logs": []}
+    url_event = threading.Event()
+    reg_event = threading.Event()
+    pattern = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+
+    def _read_logs() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            clean = line.strip()
+            if clean:
+                state_box["logs"].append(clean)
+                if len(state_box["logs"]) > 25:
+                    state_box["logs"].pop(0)
+            match = pattern.search(clean)
+            if match and not state_box["url"]:
+                state_box["url"] = match.group(0)
+                url_event.set()
+            if "Registered tunnel connection" in clean:
+                state_box["registered"] = True
+                reg_event.set()
+
+    threading.Thread(target=_read_logs, daemon=True).start()
+
+    if not url_event.wait(timeout=timeout):
+        print("⚠️ Quá thời gian chờ link Cloudflare. Log gần nhất:")
+        for lg in state_box["logs"][-6:]:
+            print("  ", lg)
+        return None
+
+    # Chờ thêm tối đa 12s để tunnel đăng ký xong kết nối & DNS sẵn sàng
+    print("⏳ Đã nhận tên miền Cloudflare, đang chờ hoàn tất đăng ký kết nối & DNS...")
+    reg_event.wait(timeout=12.0)
+    _wait_dns_ready(state_box["url"], timeout=12.0)
+    time.sleep(1.5)
+    return state_box["url"]
+
+
+def start_ssh_tunnel(provider: str, port: int, timeout: float = 25.0) -> Optional[str]:
+    """
+    Mở tunnel dự phòng bằng SSH (không cần tài khoản, tránh lỗi nhà mạng chặn trycloudflare.com).
+    - pinggy       : chạy qua cổng 443 -> https://*.a.free.pinggy.link
+    - localhost.run: chạy qua SSH      -> https://*.lhr.life
+    """
+    ssh_bin = shutil.which("ssh")
+    if not ssh_bin:
+        print("⚠️ Hệ thống chưa có lệnh `ssh` để mở tunnel dự phòng.")
+        return None
+
+    if provider == "pinggy":
+        cmd = [
+            ssh_bin, "-T", "-p", "443",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ServerAliveInterval=30",
+            f"-R0:127.0.0.1:{port}",
+            "a.pinggy.io",
+        ]
+        pattern = re.compile(r"https://[a-zA-Z0-9.-]+\.pinggy\.link")
+    else:
+        cmd = [
+            ssh_bin, "-T",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ServerAliveInterval=30",
+            "-R", f"80:127.0.0.1:{port}",
+            "nokey@localhost.run",
+        ]
+        pattern = re.compile(r"https://[a-zA-Z0-9-]+\.lhr\.life")
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    _ACTIVE_TUNNEL_PROCS.append(proc)
+
+    url_holder: Dict[str, Any] = {"url": None, "logs": []}
+    found_event = threading.Event()
+
+    def _read_logs() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            clean = line.strip()
+            if clean:
+                url_holder["logs"].append(clean)
+            match = pattern.search(clean)
+            if match and not url_holder["url"]:
+                url_holder["url"] = match.group(0)
+                found_event.set()
+
+    threading.Thread(target=_read_logs, daemon=True).start()
+    if not found_event.wait(timeout=timeout):
+        print(f"⚠️ Không lấy được URL từ {provider}. Log gần nhất:")
+        for lg in url_holder["logs"][-6:]:
+            print("  ", lg)
+        return None
+    return url_holder["url"]
+
+
+def start_ngrok_tunnel(port: int, token: Optional[str] = None) -> Optional[str]:
+    """Mở tunnel qua pyngrok (rất ổn định tại Việt Nam nếu bạn có sẵn authtoken miễn phí)."""
+    try:
+        from pyngrok import ngrok
+    except ImportError:
+        print("⚠️ Chưa cài pyngrok. Chạy `!pip install -q pyngrok` rồi thử lại.")
+        return None
+
+    auth = token or os.environ.get("NGROK_AUTHTOKEN")
+    if auth:
+        ngrok.set_auth_token(auth)
+    tunnel = ngrok.connect(port, "http")
+    return tunnel.public_url
+
+
+def start_tunnel(
+    provider: str,
+    port: int,
+    ngrok_token: Optional[str] = None,
+) -> Optional[str]:
+    """Điều phối khởi chạy tunnel theo nhà cung cấp đã chọn."""
+    _cleanup_tunnels()
+    p = (provider or "cloudflare").lower().strip()
+    if p == "cloudflare":
+        return start_cloudflare_tunnel(port)
+    if p in ("pinggy", "localhost.run"):
+        return start_ssh_tunnel(p, port)
+    if p == "ngrok":
+        return start_ngrok_tunnel(port, token=ngrok_token)
+    print(f"⚠️ Nhà cung cấp tunnel không hợp lệ: {provider}")
+    return None
 
     proc = subprocess.Popen(
         [bin_path, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
@@ -1693,13 +1347,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 # ==============================================================================
 # KHỞI CHẠY SERVER (HỖ TRỢ CẢ CLI LẪN GỌI TRỰC TIẾP TRONG NOTEBOOK)
 # ==============================================================================
-def _print_banner(port: int, tunnel_url: Optional[str]) -> None:
-    print("\n" + "=" * 66)
+def _print_banner(port: int, tunnel_url: Optional[str], provider: str = "cloudflare") -> None:
+    print("\n" + "=" * 68)
     print("🎙️  VIENEU-TTS STUDIO ĐÃ SẴN SÀNG!")
     print(f"🏠  Local URL : http://127.0.0.1:{port}")
     if tunnel_url:
-        print(f"🌍  Public URL: {tunnel_url}")
-    print("=" * 66 + "\n", flush=True)
+        print(f"🌍  Public URL: {tunnel_url}  (via {provider})")
+        if "trycloudflare.com" in tunnel_url:
+            print("💡  Mẹo nếu báo NXDOMAIN tại VN: bật Secure DNS (1.1.1.1) trên Chrome/Edge")
+            print("    hoặc chạy lại với tunnel_provider='pinggy' / 'localhost.run'.")
+    print("=" * 68 + "\n", flush=True)
 
     # Hiển thị nút bấm trực tiếp nếu đang chạy trong Kaggle / Jupyter Notebook
     try:
@@ -1709,7 +1366,7 @@ def _print_banner(port: int, tunnel_url: Optional[str]) -> None:
                 HTML(
                     f'<div style="padding:14px 18px;border-radius:12px;background:#1e1b4b;color:#fff;'
                     f'border:1px solid #4f46e5;font-family:sans-serif;margin:8px 0;">'
-                    f'<div style="font-size:13px;opacity:0.85;">VieNeu-TTS Studio đang chạy qua Cloudflare Tunnel:</div>'
+                    f'<div style="font-size:13px;opacity:0.85;">VieNeu-TTS Studio đang chạy ({provider}):</div>'
                     f'<a href="{tunnel_url}" target="_blank" style="display:inline-block;margin-top:6px;'
                     f'font-size:16px;font-weight:700;color:#34d399;text-decoration:underline;">{tunnel_url}</a>'
                     f'</div>'
@@ -1725,12 +1382,15 @@ def launch(
     host: str = "127.0.0.1",
     port: int = 7860,
     tunnel: bool = True,
+    tunnel_provider: str = "cloudflare",
+    ngrok_token: Optional[str] = None,
     output_dir: Optional[str] = None,
     blocking: bool = False,
 ) -> Dict[str, Any]:
     """
     Khởi động server từ bên trong Kaggle/Jupyter Notebook mà không bị xung đột event loop.
     Truyền biến `tts` đã load sẵn (nếu có) để bỏ qua bước tải lại model.
+    tunnel_provider: "cloudflare" | "pinggy" | "localhost.run" | "ngrok"
     """
     import uvicorn
 
@@ -1743,10 +1403,14 @@ def launch(
 
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
-    time.sleep(1.2)
+    time.sleep(1.5)
 
-    tunnel_url = start_cloudflare_tunnel(port) if tunnel else None
-    _print_banner(port, tunnel_url)
+    tunnel_url = (
+        start_tunnel(tunnel_provider, port, ngrok_token=ngrok_token)
+        if tunnel
+        else None
+    )
+    _print_banner(port, tunnel_url, provider=tunnel_provider)
 
     if blocking:
         try:
@@ -1754,16 +1418,18 @@ def launch(
                 time.sleep(1.0)
         except KeyboardInterrupt:
             server.should_exit = True
+            _cleanup_tunnels()
 
     return {
         "local_url": f"http://127.0.0.1:{port}",
         "public_url": tunnel_url,
+        "provider": tunnel_provider,
         "server": server,
     }
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="VieNeu-TTS Studio Web UI + Cloudflare Tunnel")
+    parser = argparse.ArgumentParser(description="VieNeu-TTS Studio Web UI + Public Tunnel")
     parser.add_argument("--host", default="127.0.0.1", help="Host lắng nghe (mặc định: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=7860, help="Cổng web (mặc định: 7860)")
     parser.add_argument(
@@ -1782,25 +1448,37 @@ def main() -> None:
         dest="tunnel",
         action="store_true",
         default=True,
-        help="Mở Cloudflare Quick Tunnel (mặc định bật)",
+        help="Mở tunnel công khai (mặc định bật)",
     )
     parser.add_argument(
         "--no-tunnel",
         dest="tunnel",
         action="store_false",
-        help="Tắt Cloudflare Tunnel (dùng khi chạy nội bộ trên máy cá nhân)",
+        help="Tắt tunnel (dùng khi chạy nội bộ trên máy cá nhân)",
+    )
+    parser.add_argument(
+        "--tunnel-provider",
+        default="cloudflare",
+        choices=["cloudflare", "pinggy", "localhost.run", "ngrok"],
+        help="Chọn kênh tunnel: cloudflare (mặc định), pinggy, localhost.run hoặc ngrok",
+    )
+    parser.add_argument(
+        "--ngrok-token",
+        default=None,
+        help="Authtoken của ngrok (nếu chọn --tunnel-provider ngrok)",
     )
     args = parser.parse_args()
 
-    import uvicorn
-
-    engine = VieNeuEngine(backend=None if args.backend == "auto" else args.backend)
-    app = create_app(engine=engine, output_dir=Path(args.output_dir))
-
-    tunnel_url = start_cloudflare_tunnel(args.port) if args.tunnel else None
-    _print_banner(args.port, tunnel_url)
-
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    launch(
+        backend=None if args.backend == "auto" else args.backend,
+        host=args.host,
+        port=args.port,
+        tunnel=args.tunnel,
+        tunnel_provider=args.tunnel_provider,
+        ngrok_token=args.ngrok_token,
+        output_dir=args.output_dir,
+        blocking=True,
+    )
 
 
 if __name__ == "__main__":
