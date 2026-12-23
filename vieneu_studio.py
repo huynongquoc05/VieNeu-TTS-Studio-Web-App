@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import base64
 import inspect
+import io
 import json
 import os
 import platform
@@ -37,7 +39,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel, Field
 
 # ==============================================================================
@@ -340,15 +342,62 @@ def detect_region(label: str) -> str:
     return "Khác"
 
 
+SUPPORTED_AUDIO_EXTS = {".wav", ".mp3", ".ogg", ".flac", ".m4a", ".aac", ".webm"}
+
+
+def convert_audio_to_wav_if_needed(src_path: Path, dst_wav: Path) -> Path:
+    """Chuyển đổi các định dạng không phải WAV (mp3/m4a/ogg...) sang WAV 48kHz mono nếu có ffmpeg."""
+    if src_path.suffix.lower() == ".wav":
+        return src_path
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return src_path
+    try:
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(src_path),
+                "-ac",
+                "1",
+                "-ar",
+                str(SAMPLE_RATE),
+                str(dst_wav),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=True,
+        )
+        if dst_wav.is_file() and dst_wav.stat().st_size > 0:
+            src_path.unlink(missing_ok=True)
+            return dst_wav
+    except Exception:
+        pass
+    return src_path
+
+
 # ==============================================================================
 # ENGINE SUY LUẬN VIENEU-TTS (THREAD-SAFE)
 # ==============================================================================
 class VieNeuEngine:
-    """Bọc SDK Vieneu để tái sử dụng model, bảo vệ luồng GPU và chuẩn hóa tham số infer."""
+    """Bọc SDK Vieneu để tái sử dụng model, bảo vệ luồng GPU, hỗ trợ nạp giọng mẫu nóng (live)."""
 
-    def __init__(self, tts_instance: Any = None, backend: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        tts_instance: Any = None,
+        backend: Optional[str] = None,
+        custom_voices_dir: Optional[Path] = None,
+    ) -> None:
         self._lock = threading.Lock()
         self.backend = backend or "auto"
+        self.custom_voices_dir = (
+            Path(custom_voices_dir).resolve()
+            if custom_voices_dir
+            else (DEFAULT_OUTPUT_DIR / "custom_voices").resolve()
+        )
+        self.custom_voices_dir.mkdir(parents=True, exist_ok=True)
+        self.custom_voices: Dict[str, Dict[str, Any]] = {}
 
         if tts_instance is not None:
             self.tts = tts_instance
@@ -363,8 +412,15 @@ class VieNeuEngine:
 
         self.sample_rate: int = int(getattr(self.tts, "sample_rate", SAMPLE_RATE) or SAMPLE_RATE)
         self._infer_params = set(inspect.signature(self.tts.infer).parameters.keys())
+        self._add_voice_params: Optional[set] = (
+            set(inspect.signature(self.tts.add_voice).parameters.keys())
+            if hasattr(self.tts, "add_voice")
+            else None
+        )
         self.device_label = self._detect_device()
-        self.voices = self._load_voices()
+        self._preset_voices_list = self._load_preset_voices()
+        self._load_existing_custom_voices()
+        self.voices = self.get_all_voices()
         self.default_voice = self._pick_default_voice()
 
     def _detect_device(self) -> str:
@@ -379,9 +435,9 @@ class VieNeuEngine:
             pass
         return "CPU"
 
-    def _load_voices(self) -> List[Dict[str, str]]:
-        """Lấy danh sách giọng preset và tách đúng cặp (label, voice_id)."""
-        voices: List[Dict[str, str]] = []
+    def _load_preset_voices(self) -> List[Dict[str, Any]]:
+        """Lấy danh sách giọng preset gốc và tách đúng cặp (label, voice_id)."""
+        voices: List[Dict[str, Any]] = []
         raw_list = []
         try:
             raw_list = self.tts.list_preset_voices() or []
@@ -413,13 +469,219 @@ class VieNeuEngine:
                 label = vid
 
             if vid:
-                voices.append({"id": vid, "label": label, "region": detect_region(label)})
+                voices.append(
+                    {
+                        "id": vid,
+                        "label": label,
+                        "region": detect_region(label),
+                        "is_custom": False,
+                    }
+                )
 
         if not voices and preset_keys:
             for vid in sorted(preset_keys):
-                voices.append({"id": vid, "label": vid, "region": "Khác"})
+                voices.append({"id": vid, "label": vid, "region": "Khác", "is_custom": False})
 
         return voices
+
+    def _manifest_path(self) -> Path:
+        return self.custom_voices_dir / "manifest.json"
+
+    def _save_manifest(self) -> None:
+        """Lưu danh sách giọng tự nạp ra manifest.json để dễ xuất/khôi phục."""
+        serializable = [
+            {
+                "id": v["id"],
+                "label": v["label"],
+                "filename": v["filename"],
+                "denoise": v["denoise"],
+            }
+            for v in self.custom_voices.values()
+        ]
+        self._manifest_path().write_text(
+            json.dumps({"voices": serializable}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    def _register_voice_in_sdk(self, voice_id: str, audio_path: Path, denoise: bool) -> bool:
+        """Đăng ký giọng trực tiếp vào SDK qua tts.add_voice() (không cần restart)."""
+        if self._add_voice_params is None:
+            return False
+        kwargs: Dict[str, Any] = {}
+        if "denoise" in self._add_voice_params:
+            kwargs["denoise"] = bool(denoise)
+        try:
+            with self._lock:
+                self.tts.add_voice(voice_id, str(audio_path), **kwargs)
+                if hasattr(self.tts, "save_voices"):
+                    try:
+                        self.tts.save_voices()
+                    except Exception:
+                        pass
+            return True
+        except Exception as exc:
+            print(f"⚠️ tts.add_voice('{voice_id}') thất bại, chuyển sang fallback ref_audio: {exc}")
+            return False
+
+    def _load_existing_custom_voices(self) -> None:
+        """Tự động nạp lại các giọng mẫu đã lưu trong custom_voices_dir (hoặc --voices-dir)."""
+        manifest = self._manifest_path()
+        loaded_files = set()
+
+        if manifest.is_file():
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+                for item in data.get("voices", []):
+                    fname = str(item.get("filename") or "")
+                    fpath = self.custom_voices_dir / fname
+                    vid = str(item.get("id") or "").strip()
+                    if not vid or not fpath.is_file():
+                        continue
+                    denoise = bool(item.get("denoise", False))
+                    registered = self._register_voice_in_sdk(vid, fpath, denoise=denoise)
+                    self.custom_voices[vid] = {
+                        "id": vid,
+                        "label": str(item.get("label") or f"{vid} (Custom)"),
+                        "region": "Custom",
+                        "is_custom": True,
+                        "denoise": denoise,
+                        "filename": fpath.name,
+                        "path": str(fpath),
+                        "registered_native": registered,
+                        "ref_audio_url": f"/api/custom-voices/audio/{fpath.name}",
+                    }
+                    loaded_files.add(fpath.name)
+            except Exception as exc:
+                print(f"⚠️ Không thể đọc manifest giọng tự nạp: {exc}")
+
+        # Tự quét thêm file âm thanh rời nếu người dùng trỏ --voices-dir vào Kaggle Dataset
+        for fpath in sorted(self.custom_voices_dir.iterdir()):
+            if (
+                fpath.is_file()
+                and fpath.suffix.lower() in SUPPORTED_AUDIO_EXTS
+                and fpath.name not in loaded_files
+            ):
+                vid = fpath.stem
+                if vid in self.custom_voices:
+                    continue
+                registered = self._register_voice_in_sdk(vid, fpath, denoise=False)
+                self.custom_voices[vid] = {
+                    "id": vid,
+                    "label": f"{vid} (Custom)",
+                    "region": "Custom",
+                    "is_custom": True,
+                    "denoise": False,
+                    "filename": fpath.name,
+                    "path": str(fpath),
+                    "registered_native": registered,
+                    "ref_audio_url": f"/api/custom-voices/audio/{fpath.name}",
+                }
+
+    def get_all_voices(self) -> List[Dict[str, Any]]:
+        """Gộp danh sách giọng tự nạp (lên đầu) và giọng preset, loại bỏ trùng lặp."""
+        custom_list = [
+            {
+                "id": v["id"],
+                "label": v["label"],
+                "region": "Custom",
+                "is_custom": True,
+                "denoise": v["denoise"],
+                "registered_native": v["registered_native"],
+                "ref_audio_url": v["ref_audio_url"],
+            }
+            for v in self.custom_voices.values()
+        ]
+        custom_ids = set(self.custom_voices.keys())
+        preset_list = [v for v in self._preset_voices_list if v["id"] not in custom_ids]
+        self.voices = custom_list + preset_list
+        return self.voices
+
+    def add_custom_voice(
+        self,
+        name: str,
+        audio_bytes: bytes,
+        filename: str,
+        denoise: bool = False,
+        label: str = "",
+    ) -> Dict[str, Any]:
+        """Lưu file giọng mẫu và đăng ký nóng vào engine đang chạy."""
+        clean_id = re.sub(r"[/\\<>:\"|?*]+", " ", (name or "").strip())
+        clean_id = re.sub(r"\s+", " ", clean_id).strip()[:60]
+        if not clean_id:
+            raise ValueError("Tên giọng không được để trống.")
+        if not audio_bytes:
+            raise ValueError("File âm thanh trống.")
+
+        ext = Path(filename or "sample.wav").suffix.lower()
+        if ext not in SUPPORTED_AUDIO_EXTS:
+            ext = ".wav"
+
+        safe_stem = slugify(clean_id, fallback="custom_voice")
+        unique_prefix = f"{safe_stem}_{uuid.uuid4().hex[:6]}"
+        raw_path = self.custom_voices_dir / f"{unique_prefix}{ext}"
+        raw_path.write_bytes(audio_bytes)
+
+        final_path = convert_audio_to_wav_if_needed(
+            raw_path, self.custom_voices_dir / f"{unique_prefix}.wav"
+        )
+
+        # Nếu trùng tên giọng custom cũ thì dọn file cũ
+        old_entry = self.custom_voices.get(clean_id)
+        if old_entry and old_entry.get("path") and old_entry["path"] != str(final_path):
+            try:
+                old_p = Path(old_entry["path"])
+                if old_p.is_file() and old_p.is_relative_to(self.custom_voices_dir):
+                    old_p.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        registered = self._register_voice_in_sdk(clean_id, final_path, denoise=denoise)
+        display_label = (label or "").strip() or f"🎙️ {clean_id} — Giọng tự nạp"
+
+        entry = {
+            "id": clean_id,
+            "label": display_label,
+            "region": "Custom",
+            "is_custom": True,
+            "denoise": bool(denoise),
+            "filename": final_path.name,
+            "path": str(final_path),
+            "registered_native": registered,
+            "ref_audio_url": f"/api/custom-voices/audio/{final_path.name}",
+        }
+        self.custom_voices[clean_id] = entry
+        self._save_manifest()
+        self.get_all_voices()
+        return entry
+
+    def remove_custom_voice(self, voice_id: str) -> bool:
+        """Xóa một giọng tự nạp khỏi RAM và thư mục custom_voices."""
+        entry = self.custom_voices.pop(voice_id, None)
+        if not entry:
+            return False
+
+        if hasattr(self.tts, "remove_voice"):
+            try:
+                with self._lock:
+                    self.tts.remove_voice(voice_id)
+                    if hasattr(self.tts, "save_voices"):
+                        try:
+                            self.tts.save_voices()
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+        try:
+            fpath = Path(entry["path"])
+            if fpath.is_file() and fpath.is_relative_to(self.custom_voices_dir):
+                fpath.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+        self._save_manifest()
+        self.get_all_voices()
+        return True
 
     def _pick_default_voice(self) -> str:
         ids = [v["id"] for v in self.voices]
@@ -438,16 +700,25 @@ class VieNeuEngine:
         top_p: float = 0.95,
         repetition_penalty: float = 1.1,
     ) -> np.ndarray:
-        """Gọi tts.infer an toàn luồng và chỉ truyền các tham số mà phiên bản SDK hỗ trợ."""
+        """Gọi tts.infer an toàn luồng, tự dùng giọng đã đăng ký hoặc fallback ref_audio."""
+        target_voice = voice or self.default_voice
+        custom_entry = self.custom_voices.get(target_voice)
+
         candidate_kwargs: Dict[str, Any] = {
             "text": text,
-            "voice": voice or self.default_voice,
             "temperature": float(temperature),
             "silence_p": float(silence_p),
             "crossfade_p": float(crossfade_p),
             "top_p": float(top_p),
             "repetition_penalty": float(repetition_penalty),
         }
+
+        if custom_entry and not custom_entry.get("registered_native"):
+            candidate_kwargs["ref_audio"] = custom_entry["path"]
+            candidate_kwargs["denoise"] = bool(custom_entry.get("denoise", False))
+        else:
+            candidate_kwargs["voice"] = target_voice
+
         call_kwargs = {
             k: v for k, v in candidate_kwargs.items() if k in self._infer_params
         }
@@ -463,6 +734,22 @@ class VieNeuEngine:
 # ==============================================================================
 # PYDANTIC SCHEMAS & FASTAPI BACKEND
 # ==============================================================================
+class AddVoiceRequest(BaseModel):
+    name: str
+    filename: str = "sample.wav"
+    audio_b64: str
+    denoise: bool = False
+    label: str = ""
+
+
+class RemoveVoiceRequest(BaseModel):
+    voice_id: str
+
+
+class ImportVoicePackRequest(BaseModel):
+    zip_b64: str
+
+
 class SegmentItem(BaseModel):
     id: Optional[str] = None
     name: str = "doan"
@@ -519,10 +806,153 @@ def create_app(engine: VieNeuEngine, output_dir: Path) -> FastAPI:
         return {
             "device": engine.device_label,
             "sample_rate": engine.sample_rate,
-            "voices": engine.voices,
+            "voices": engine.get_all_voices(),
             "default_voice": engine.default_voice,
             "sample_segments": SAMPLE_SEGMENTS,
+            "supports_native_add_voice": engine._add_voice_params is not None,
         }
+
+    @app.post("/api/voices/add")
+    def add_custom_voice_api(req: AddVoiceRequest) -> Dict[str, Any]:
+        raw_b64 = req.audio_b64.split(",", 1)[-1].strip()
+        try:
+            audio_bytes = base64.b64decode(raw_b64)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Dữ liệu âm thanh Base64 không hợp lệ.") from exc
+
+        if len(audio_bytes) > 25 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="File giọng mẫu quá lớn (tối đa 25 MB).")
+
+        t0 = time.time()
+        try:
+            entry = engine.add_custom_voice(
+                name=req.name,
+                audio_bytes=audio_bytes,
+                filename=req.filename,
+                denoise=req.denoise,
+                label=req.label,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Không thể nạp giọng mẫu: {exc}") from exc
+
+        return {
+            "voice": {
+                "id": entry["id"],
+                "label": entry["label"],
+                "region": "Custom",
+                "is_custom": True,
+                "denoise": entry["denoise"],
+                "registered_native": entry["registered_native"],
+                "ref_audio_url": entry["ref_audio_url"],
+            },
+            "voices": engine.get_all_voices(),
+            "elapsed": round(time.time() - t0, 2),
+        }
+
+    @app.post("/api/voices/remove")
+    def remove_custom_voice_api(req: RemoveVoiceRequest) -> Dict[str, Any]:
+        ok = engine.remove_custom_voice(req.voice_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Không tìm thấy giọng tự nạp này.")
+        return {"removed": req.voice_id, "voices": engine.get_all_voices()}
+
+    @app.get("/api/custom-voices/audio/{filename}")
+    async def serve_custom_voice_audio(filename: str) -> FileResponse:
+        if any(sep in filename for sep in ("/", "\\", "..")):
+            raise HTTPException(status_code=400, detail="Tên file không hợp lệ.")
+        target = (engine.custom_voices_dir / filename).resolve()
+        if not target.is_file() or not target.is_relative_to(engine.custom_voices_dir):
+            raise HTTPException(status_code=404, detail="Không tìm thấy file giọng mẫu.")
+        media = "audio/wav" if target.suffix.lower() == ".wav" else "application/octet-stream"
+        return FileResponse(path=str(target), media_type=media, filename=target.name)
+
+    @app.get("/api/voices/export-pack")
+    def export_voice_pack() -> Response:
+        if not engine.custom_voices:
+            raise HTTPException(status_code=400, detail="Chưa có giọng tự nạp nào để xuất gói.")
+        buf = io.BytesIO()
+        manifest_items = []
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for v in engine.custom_voices.values():
+                fpath = Path(v["path"])
+                if not fpath.is_file():
+                    continue
+                zf.write(fpath, arcname=fpath.name)
+                manifest_items.append(
+                    {
+                        "id": v["id"],
+                        "label": v["label"],
+                        "filename": fpath.name,
+                        "denoise": v["denoise"],
+                    }
+                )
+            zf.writestr(
+                "manifest.json",
+                json.dumps({"voices": manifest_items}, ensure_ascii=False, indent=2),
+            )
+        return Response(
+            content=buf.getvalue(),
+            media_type="application/zip",
+            headers={"Content-Disposition": 'attachment; filename="vieneu_custom_voices.zip"'},
+        )
+
+    @app.post("/api/voices/import-pack")
+    def import_voice_pack(req: ImportVoicePackRequest) -> Dict[str, Any]:
+        raw_b64 = req.zip_b64.split(",", 1)[-1].strip()
+        try:
+            zip_bytes = base64.b64decode(raw_b64)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="File ZIP không hợp lệ.") from exc
+
+        if len(zip_bytes) > 80 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="Gói ZIP quá lớn (tối đa 80 MB).")
+
+        imported: List[str] = []
+        try:
+            with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+                manifest_map: Dict[str, Dict[str, Any]] = {}
+                if "manifest.json" in zf.namelist():
+                    try:
+                        mdata = json.loads(zf.read("manifest.json").decode("utf-8"))
+                        for item in mdata.get("voices", []):
+                            if item.get("filename"):
+                                manifest_map[item["filename"]] = item
+                    except Exception:
+                        pass
+
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    base_name = Path(info.filename).name
+                    if not base_name or base_name.startswith("."):
+                        continue
+                    ext = Path(base_name).suffix.lower()
+                    if ext not in SUPPORTED_AUDIO_EXTS:
+                        continue
+
+                    meta = manifest_map.get(base_name, {})
+                    v_name = str(meta.get("id") or Path(base_name).stem)
+                    v_label = str(meta.get("label") or "")
+                    v_denoise = bool(meta.get("denoise", False))
+                    entry = engine.add_custom_voice(
+                        name=v_name,
+                        audio_bytes=zf.read(info.filename),
+                        filename=base_name,
+                        denoise=v_denoise,
+                        label=v_label,
+                    )
+                    imported.append(entry["id"])
+        except zipfile.BadZipFile as exc:
+            raise HTTPException(status_code=400, detail="File tải lên không phải định dạng .zip hợp lệ.") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Lỗi khi nhập gói giọng: {exc}") from exc
+
+        if not imported:
+            raise HTTPException(status_code=400, detail="Không tìm thấy file âm thanh hợp lệ (.wav/.mp3...) trong gói ZIP.")
+
+        return {"imported": imported, "count": len(imported), "voices": engine.get_all_voices()}
 
     @app.post("/api/preview-segment")
     def preview_segment(req: PreviewRequest) -> Dict[str, Any]:
@@ -793,6 +1223,82 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   <!-- Hidden file input cho chức năng Nhập JSON -->
   <input id="json-file-input" type="file" accept=".json" class="hidden" />
+  <input id="voice-pack-input" type="file" accept=".zip" class="hidden" />
+
+  <!-- Modal Quản Lý & Nạp Giọng Mẫu (Live Voice Clone - Không cần restart Kaggle) -->
+  <div id="voice-modal" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4">
+    <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+      <!-- Header modal -->
+      <div class="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+        <div>
+          <h3 class="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+            <span>Nạp giọng mẫu trực tiếp (Zero-shot / Clone)</span>
+            <span class="px-2 py-0.5 text-[10px] font-semibold rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300">Không cần restart</span>
+          </h3>
+          <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Đăng ký 1 lần bằng <code>tts.add_voice()</code>, dùng ngay cho mọi đoạn kịch bản.</p>
+        </div>
+        <button id="btn-close-voice-modal" class="p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 transition" title="Đóng">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" /></svg>
+        </button>
+      </div>
+
+      <!-- Body modal -->
+      <div class="p-5 overflow-y-auto space-y-5">
+        <!-- Form nạp giọng mới -->
+        <div class="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-3.5">
+          <div class="grid grid-cols-1 sm:grid-cols-12 gap-3">
+            <div class="sm:col-span-6">
+              <label class="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">Tên giọng (ID gọi trong danh sách)</label>
+              <input id="new-voice-name" type="text" placeholder="vd: Gemini_KiemHiep" class="w-full rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div class="sm:col-span-6">
+              <label class="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">Mô tả ngắn (tùy chọn)</label>
+              <input id="new-voice-label" type="text" placeholder="vd: Nam trầm · Kể chuyện kiếm hiệp" class="w-full rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+          </div>
+
+          <div>
+            <label class="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">File âm thanh mẫu (khuyến nghị 3–10 giây rõ tiếng, .wav / .mp3 / .m4a / .ogg)</label>
+            <input id="new-voice-file" type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.flac" class="block w-full text-xs text-slate-500 dark:text-slate-400 file:mr-3 file:py-2 file:px-3.5 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100 dark:file:bg-indigo-500/20 dark:file:text-indigo-300 cursor-pointer" />
+            <div id="new-voice-preview-wrap" class="hidden mt-2.5">
+              <audio id="new-voice-preview-audio" controls class="w-full"></audio>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <label class="inline-flex items-start gap-2 text-xs cursor-pointer select-none max-w-md">
+              <input id="new-voice-denoise" type="checkbox" class="mt-0.5 w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500" />
+              <span class="text-slate-600 dark:text-slate-300">
+                <b>Bật lọc ồn (denoise)</b> — <i>Nên tắt nếu mẫu lấy từ Gemini TTS / thu âm sạch; bật nếu cắt từ video có tiếng quạt/nhiễu nền.</i>
+              </span>
+            </label>
+
+            <button id="btn-submit-new-voice" class="px-4 py-2.5 rounded-xl text-xs sm:text-sm font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm transition flex items-center gap-1.5 disabled:opacity-50">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15" /></svg>
+              <span id="btn-submit-voice-text">Nạp giọng ngay</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Danh sách giọng đã tự nạp + Xuất/Nhập gói ZIP mang qua phiên Kaggle mới -->
+        <div class="space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h4 class="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">Giọng tự nạp đang có (<span id="modal-custom-count">0</span>)</h4>
+            <div class="flex items-center gap-2">
+              <button id="btn-import-voice-pack" class="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 transition" title="Khôi phục nhanh nhiều giọng từ file .zip (hoặc zip chứa các file .wav)">
+                Nhập gói .ZIP
+              </button>
+              <button id="btn-export-voice-pack" class="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 transition" title="Tải toàn bộ giọng tự nạp về máy để tái sử dụng cho phiên Kaggle sau">
+                Tải gói .ZIP
+              </button>
+            </div>
+          </div>
+
+          <div id="custom-voices-list" class="space-y-2.5"></div>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <!-- Top Navigation Bar -->
   <header class="sticky top-0 z-30 border-b border-slate-200/80 dark:border-slate-800/80 bg-white/85 dark:bg-slate-950/85 backdrop-blur-md">
@@ -813,6 +1319,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
 
       <div class="flex items-center gap-2">
+        <button id="btn-open-voice-modal" class="px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm transition flex items-center gap-1.5" title="Nạp thêm giọng mẫu (Gemini TTS / WAV / MP3) trực tiếp không cần restart">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15" /></svg>
+          <span>Nạp giọng mẫu</span>
+          <span id="custom-voice-count" class="hidden px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-white/20 text-white">0</span>
+        </button>
         <button id="btn-import-json" class="px-3 py-2 rounded-xl text-xs sm:text-sm font-medium bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/90 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 transition flex items-center gap-1.5" title="Nhập kịch bản từ file JSON">
           <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5" /></svg>
           <span class="hidden sm:inline">Nhập JSON</span>
@@ -840,7 +1351,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <section class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 shadow-sm">
           <div class="grid grid-cols-1 sm:grid-cols-12 gap-4">
             <div class="sm:col-span-7">
-              <label class="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">Giọng đọc mặc định (Preset Apache 2.0)</label>
+              <div class="flex items-center justify-between mb-1.5">
+                <label class="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">Giọng đọc mặc định (Preset &amp; Tự nạp)</label>
+                <button id="btn-quick-add-voice" type="button" class="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline">+ Thêm giọng mới</button>
+              </div>
               <select id="global-voice" class="w-full rounded-xl bg-slate-50 dark:bg-slate-800/90 border border-slate-300 dark:border-slate-700 px-3.5 py-2.5 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500"></select>
             </div>
             <div class="sm:col-span-5">
@@ -1153,8 +1667,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (includeInherit) {
         html += `<option value="" ${!selectedId ? 'selected' : ''}>— Dùng giọng mặc định —</option>`;
       }
+      const customVoices = state.voices.filter((v) => v.is_custom || v.region === 'Custom');
+      if (customVoices.length) {
+        html += `<optgroup label="⭐ Giọng tự nạp (Custom Clone)">`;
+        for (const v of customVoices) {
+          const sel = v.id === selectedId ? 'selected' : '';
+          html += `<option value="${escapeHtml(v.id)}" ${sel}>${escapeHtml(v.label)}</option>`;
+        }
+        html += `</optgroup>`;
+      }
       const groups = { 'Bắc': [], 'Trung': [], 'Nam': [], 'Khác': [] };
       for (const v of state.voices) {
+        if (v.is_custom || v.region === 'Custom') continue;
         (groups[v.region] || groups['Khác']).push(v);
       }
       for (const [region, list] of Object.entries(groups)) {
@@ -1167,6 +1691,171 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         html += `</optgroup>`;
       }
       return html;
+    }
+
+    // =========================================================================
+    // QUẢN LÝ GIỌNG TỰ NẠP (LIVE VOICE CLONE MODAL)
+    // =========================================================================
+    function refreshVoiceDropdowns(selectNewVoiceId = null) {
+      const currentGlobal = selectNewVoiceId || $('global-voice').value || state.defaultVoice;
+      const validGlobal = state.voices.some((v) => v.id === currentGlobal)
+        ? currentGlobal
+        : (state.voices[0]?.id || '');
+
+      $('global-voice').innerHTML = buildVoiceOptionsHtml(validGlobal, false);
+      $('global-voice').value = validGlobal;
+
+      // Dọn các đoạn đang trỏ tới giọng đã bị xóa
+      state.segments.forEach((seg) => {
+        if (seg.voice && !state.voices.some((v) => v.id === seg.voice)) {
+          seg.voice = '';
+        }
+      });
+      renderSegmentCards();
+      renderCustomVoicesModalList();
+      updateCustomVoiceBadge();
+      saveDraftToLocal();
+    }
+
+    function updateCustomVoiceBadge() {
+      const count = state.voices.filter((v) => v.is_custom || v.region === 'Custom').length;
+      $('modal-custom-count').textContent = count;
+      const badge = $('custom-voice-count');
+      badge.textContent = count;
+      badge.classList.toggle('hidden', count === 0);
+    }
+
+    function renderCustomVoicesModalList() {
+      const listEl = $('custom-voices-list');
+      const customVoices = state.voices.filter((v) => v.is_custom || v.region === 'Custom');
+      updateCustomVoiceBadge();
+
+      if (!customVoices.length) {
+        listEl.innerHTML = `
+          <div class="p-6 text-center rounded-xl border-2 border-dashed border-slate-200 dark:border-slate-800 text-xs text-slate-400">
+            Chưa có giọng tự nạp nào. Chọn file mẫu (3–10 giây) ở trên rồi bấm <b>Nạp giọng ngay</b>, hoặc bấm <b>Nhập gói .ZIP</b> để khôi phục nhanh.
+          </div>`;
+        return;
+      }
+
+      listEl.innerHTML = '';
+      customVoices.forEach((v) => {
+        const row = document.createElement('div');
+        row.className = 'p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-2.5';
+        const modeTag = v.registered_native
+          ? '<span class="px-1.5 py-0.5 text-[10px] rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">Đã cache add_voice</span>'
+          : '<span class="px-1.5 py-0.5 text-[10px] rounded bg-amber-500/15 text-amber-600 dark:text-amber-400">Fallback ref_audio</span>';
+
+        row.innerHTML = `
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="min-w-0">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="text-sm font-semibold text-slate-900 dark:text-white">${escapeHtml(v.id)}</span>
+                ${modeTag}
+                <span class="text-[11px] text-slate-400">${v.denoise ? 'denoise=ON' : 'denoise=OFF'}</span>
+              </div>
+              <div class="text-xs text-slate-500 dark:text-slate-400 truncate">${escapeHtml(v.label)}</div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button data-vaction="use" class="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 dark:bg-indigo-500/15 dark:hover:bg-indigo-500/25 dark:text-indigo-300 transition">Dùng ngay</button>
+              <button data-vaction="test" class="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 transition">Thử giọng AI</button>
+              <button data-vaction="delete" class="px-2 py-1.5 rounded-lg text-xs font-medium text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 transition">Xóa</button>
+            </div>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 items-center">
+            <div>
+              <div class="text-[10px] uppercase tracking-wider text-slate-400 mb-1">Âm thanh mẫu gốc</div>
+              <audio controls src="${escapeHtml(v.ref_audio_url || '')}" class="w-full"></audio>
+            </div>
+            <div data-test-slot class="hidden">
+              <div class="text-[10px] uppercase tracking-wider text-emerald-500 mb-1">Kết quả VieNeu đọc thử</div>
+              <audio controls class="w-full"></audio>
+            </div>
+          </div>
+        `;
+
+        row.querySelector('[data-vaction="use"]').addEventListener('click', () => {
+          $('global-voice').value = v.id;
+          saveDraftToLocal();
+          closeVoiceModal();
+          showToast(`Đã chọn "${v.id}" làm giọng mặc định!`, 'success');
+        });
+
+        const testBtn = row.querySelector('[data-vaction="test"]');
+        testBtn.addEventListener('click', async () => {
+          const origText = testBtn.textContent;
+          testBtn.disabled = true;
+          testBtn.textContent = 'Đang đọc...';
+          try {
+            const res = await fetch('/api/preview-segment', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                text: 'Xin chào, đây là giọng đọc thử nghiệm vừa được nạp trực tiếp vào VieNeu Studio mà không cần khởi động lại hệ thống.',
+                voice: v.id,
+                temperature: 0.8,
+                silence_p: 0.25,
+                crossfade_p: 0.05,
+                clean_markdown: true,
+              }),
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.detail || 'Lỗi thử giọng');
+            const slot = row.querySelector('[data-test-slot]');
+            slot.classList.remove('hidden');
+            const player = slot.querySelector('audio');
+            player.src = data.audio_url;
+            player.play().catch(() => {});
+            showToast(`Đã đọc thử giọng "${v.id}" (${data.elapsed}s)`, 'success');
+          } catch (err) {
+            showToast(err.message, 'error');
+          } finally {
+            testBtn.disabled = false;
+            testBtn.textContent = origText;
+          }
+        });
+
+        row.querySelector('[data-vaction="delete"]').addEventListener('click', async () => {
+          const ok = await showConfirm(`Xóa giọng "${v.id}"?`, 'Giọng này sẽ bị gỡ khỏi danh sách và xóa file mẫu trong phiên hiện tại.');
+          if (!ok) return;
+          try {
+            const res = await fetch('/api/voices/remove', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ voice_id: v.id }),
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.detail || 'Không thể xóa giọng');
+            state.voices = data.voices || [];
+            refreshVoiceDropdowns();
+            showToast(`Đã xóa giọng "${v.id}".`, 'info');
+          } catch (err) {
+            showToast(err.message, 'error');
+          }
+        });
+
+        listEl.appendChild(row);
+      });
+    }
+
+    function openVoiceModal() {
+      renderCustomVoicesModalList();
+      $('voice-modal').classList.remove('hidden');
+      $('voice-modal').classList.add('flex');
+    }
+
+    function closeVoiceModal() {
+      $('voice-modal').classList.add('hidden');
+      $('voice-modal').classList.remove('flex');
+    }
+
+    function readFileAsBase64(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Không thể đọc file từ máy tính.'));
+        reader.readAsDataURL(file);
+      });
     }
 
     function escapeHtml(str) {
@@ -1572,6 +2261,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         $('device-badge').textContent = `Thiết bị: ${info.device} · ${state.voices.length} giọng preset`;
         $('global-voice').innerHTML = buildVoiceOptionsHtml(state.defaultVoice, false);
+        updateCustomVoiceBadge();
 
         // Khôi phục bản nháp lưu gần nhất (nếu có)
         const savedRaw = localStorage.getItem('vieneu_studio_draft_v1');
@@ -1614,6 +2304,114 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     $('btn-theme').addEventListener('click', () => {
       const isDark = document.documentElement.classList.toggle('dark');
       localStorage.setItem('vieneu_theme', isDark ? 'dark' : 'light');
+    });
+
+    // Sự kiện Modal nạp giọng mẫu trực tiếp
+    $('btn-open-voice-modal').addEventListener('click', openVoiceModal);
+    $('btn-quick-add-voice').addEventListener('click', openVoiceModal);
+    $('btn-close-voice-modal').addEventListener('click', closeVoiceModal);
+    $('voice-modal').addEventListener('click', (e) => {
+      if (e.target === $('voice-modal')) closeVoiceModal();
+    });
+
+    let _localPreviewObjUrl = null;
+    $('new-voice-file').addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      if (!file) {
+        $('new-voice-preview-wrap').classList.add('hidden');
+        return;
+      }
+      if (!$('new-voice-name').value.trim()) {
+        $('new-voice-name').value = file.name.replace(/\.[^/.]+$/, '').slice(0, 40);
+      }
+      if (_localPreviewObjUrl) URL.revokeObjectURL(_localPreviewObjUrl);
+      _localPreviewObjUrl = URL.createObjectURL(file);
+      $('new-voice-preview-audio').src = _localPreviewObjUrl;
+      $('new-voice-preview-wrap').classList.remove('hidden');
+    });
+
+    $('btn-submit-new-voice').addEventListener('click', async () => {
+      const file = $('new-voice-file').files?.[0];
+      const name = $('new-voice-name').value.trim();
+      const label = $('new-voice-label').value.trim();
+      const denoise = $('new-voice-denoise').checked;
+
+      if (!name) {
+        showToast('Hãy đặt tên cho giọng mẫu trước khi nạp.', 'warning');
+        return;
+      }
+      if (!file) {
+        showToast('Hãy chọn 1 file âm thanh mẫu (.wav / .mp3 / .m4a...).', 'warning');
+        return;
+      }
+
+      const btn = $('btn-submit-new-voice');
+      btn.disabled = true;
+      $('btn-submit-voice-text').textContent = 'Đang trích xuất giọng...';
+
+      try {
+        const audio_b64 = await readFileAsBase64(file);
+        const res = await fetch('/api/voices/add', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name,
+            filename: file.name,
+            audio_b64,
+            denoise,
+            label,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Lỗi khi nạp giọng mẫu.');
+
+        state.voices = data.voices || [];
+        refreshVoiceDropdowns(data.voice?.id);
+
+        // Xóa trắng form để tiện nạp tiếp giọng khác
+        $('new-voice-name').value = '';
+        $('new-voice-label').value = '';
+        $('new-voice-file').value = '';
+        $('new-voice-preview-wrap').classList.add('hidden');
+        showToast(`Đã nạp giọng "${data.voice.id}" thành công trong ${data.elapsed}s!`, 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        btn.disabled = false;
+        $('btn-submit-voice-text').textContent = 'Nạp giọng ngay';
+      }
+    });
+
+    $('btn-export-voice-pack').addEventListener('click', () => {
+      const count = state.voices.filter((v) => v.is_custom || v.region === 'Custom').length;
+      if (!count) {
+        showToast('Chưa có giọng tự nạp nào để tải gói ZIP.', 'warning');
+        return;
+      }
+      window.location.href = '/api/voices/export-pack';
+    });
+
+    $('btn-import-voice-pack').addEventListener('click', () => $('voice-pack-input').click());
+    $('voice-pack-input').addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      showToast('Đang giải nén & nạp toàn bộ giọng từ gói ZIP...', 'info');
+      try {
+        const zip_b64 = await readFileAsBase64(file);
+        const res = await fetch('/api/voices/import-pack', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ zip_b64 }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Không thể nhập gói giọng.');
+        state.voices = data.voices || [];
+        refreshVoiceDropdowns(data.imported?.[0] || null);
+        showToast(`Đã khôi phục ${data.count} giọng từ gói ZIP!`, 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      e.target.value = '';
     });
 
     $('toggle-advanced').addEventListener('click', () => {
@@ -1830,17 +2628,24 @@ def launch(
     tunnel_provider: str = "cloudflare",
     ngrok_token: Optional[str] = None,
     output_dir: Optional[str] = None,
+    voices_dir: Optional[str] = None,
     blocking: bool = False,
 ) -> Dict[str, Any]:
     """
     Khởi động server từ bên trong Kaggle/Jupyter Notebook mà không bị xung đột event loop.
     Truyền biến `tts` đã load sẵn (nếu có) để bỏ qua bước tải lại model.
     tunnel_provider: "cloudflare" | "pinggy" | "localhost.run" | "ngrok"
+    voices_dir: thư mục chứa sẵn các file giọng mẫu (.wav/.mp3...) để tự động nạp khi khởi động.
     """
     import uvicorn
 
     out_path = Path(output_dir) if output_dir else DEFAULT_OUTPUT_DIR
-    engine = VieNeuEngine(tts_instance=tts, backend=backend)
+    custom_voices_path = Path(voices_dir) if voices_dir else (out_path / "custom_voices")
+    engine = VieNeuEngine(
+        tts_instance=tts,
+        backend=backend,
+        custom_voices_dir=custom_voices_path,
+    )
     app = create_app(engine=engine, output_dir=out_path)
 
     config = uvicorn.Config(app, host=host, port=port, log_level="warning")
@@ -1889,6 +2694,11 @@ def main() -> None:
         help="Thư mục lưu file âm thanh đầu ra",
     )
     parser.add_argument(
+        "--voices-dir",
+        default=None,
+        help="Thư mục chứa sẵn file giọng mẫu (.wav/.mp3...) hoặc manifest.json để tự động nạp lúc khởi động",
+    )
+    parser.add_argument(
         "--tunnel",
         dest="tunnel",
         action="store_true",
@@ -1922,6 +2732,7 @@ def main() -> None:
         tunnel_provider=args.tunnel_provider,
         ngrok_token=args.ngrok_token,
         output_dir=args.output_dir,
+        voices_dir=args.voices_dir,
         blocking=True,
     )
 
